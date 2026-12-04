@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <unordered_map>
 
 namespace blender {
 
@@ -41,17 +42,52 @@ using HamunGpuRenderFn = int (*)(uint32_t, uint32_t, uint8_t *, uint64_t,
 static HMODULE hamun_renderer_dll = nullptr;
 static HamunGpuRenderFn hamun_render_function = nullptr;
 static bool hamun_load_attempted = false;
-/* Stage 2.1: invalidation + throttling for a synchronous Vulkan readback. */
-static bool hamun_frame_valid = false;
-static bool hamun_scene_dirty = true;
-static bool hamun_last_edit_mode = false;
-static float hamun_last_view_projection[16] = {};
-static const ARegion *hamun_last_region = nullptr;
-static std::chrono::steady_clock::time_point hamun_last_render_attempt{};
+/* Stage 4.3: each Blender 3D View region needs its own CPU image, camera
+ * state, and render throttle. TexturePool remains owned by the active GPU
+ * context; only CPU-side data is cached here. */
 static constexpr auto HAMUN_MIN_FRAME_INTERVAL = std::chrono::milliseconds(33);
-static std::vector<uint8_t> hamun_rgba;
 constexpr uint32_t HAMUN_PREVIEW_W = 512;
 constexpr uint32_t HAMUN_PREVIEW_H = 512;
+static constexpr size_t HAMUN_MAX_VIEW_CACHES = 8;
+static uint64_t hamun_scene_revision = 1;
+static uint64_t hamun_view_use_counter = 0;
+
+struct HamunViewportFrame {
+  bool valid = false;
+  bool last_edit_mode = false;
+  float last_view_projection[16] = {};
+  uint64_t seen_scene_revision = 0;
+  uint64_t last_used = 0;
+  std::chrono::steady_clock::time_point last_render_attempt{};
+  std::vector<uint8_t> rgba;
+};
+
+static std::unordered_map<const ARegion *, HamunViewportFrame> hamun_view_frames;
+
+/* Bound cache memory to at most eight region-sized RGBA images. We never
+ * dereference stored region pointers; Blender owns their lifetimes. */
+static HamunViewportFrame &hamun_view_frame_for(const ARegion *region)
+{
+  const auto found = hamun_view_frames.find(region);
+  if (found != hamun_view_frames.end()) {
+    found->second.last_used = ++hamun_view_use_counter;
+    return found->second;
+  }
+  if (hamun_view_frames.size() >= HAMUN_MAX_VIEW_CACHES) {
+    auto oldest = hamun_view_frames.begin();
+    for (auto it = hamun_view_frames.begin(); it != hamun_view_frames.end(); ++it) {
+      if (it->second.last_used < oldest->second.last_used) {
+        oldest = it;
+      }
+    }
+    hamun_view_frames.erase(oldest);
+  }
+  auto &frame = hamun_view_frames[region];
+  frame.last_used = ++hamun_view_use_counter;
+  fprintf(stderr, "[HAMUN][view] registered viewport=%p cached=%zu\n",
+          static_cast<const void *>(region), hamun_view_frames.size());
+  return frame;
+}
 
 static void hamun_load_renderer()
 {
@@ -80,12 +116,21 @@ static void hamun_view_update(RenderEngine * /*engine*/,
 {
   hamun_load_renderer();
   /* Blender reports scene/depsgraph changes through this callback. */
-  hamun_scene_dirty = true;
+  ++hamun_scene_revision;
+  if (hamun_scene_revision == 0) {
+    /* On wraparound, invalidate every cached frame. */
+    hamun_scene_revision = 1;
+    for (auto &item : hamun_view_frames) {
+      item.second.seen_scene_revision = 0;
+    }
+  }
 }
 
 /* Stage 3: accumulate all visible evaluated meshes in one indexed stream.
  * Keep edit-mode evaluation, per-object transforms and a global triangle budget. */
-static bool hamun_make_scene_frame(const bContext *context, Depsgraph *depsgraph)
+static bool hamun_make_scene_frame(const bContext *context,
+                                   Depsgraph *depsgraph,
+                                   std::vector<uint8_t> &rgba)
 {
   if (hamun_render_function == nullptr || depsgraph == nullptr || context == nullptr) {
     return false;
@@ -209,6 +254,7 @@ static bool hamun_make_scene_frame(const bContext *context, Depsgraph *depsgraph
   }
   if (indices.empty()) {
     fprintf(stderr, "[HAMUN][stage3] no visible triangles found\n");
+    rgba.clear();
     return false;
   }
 
@@ -218,11 +264,11 @@ static bool hamun_make_scene_frame(const bContext *context, Depsgraph *depsgraph
   const float sun[12] = {0.0f, 0.0f, 0.0f, 2.0f,
                          0.0f, 0.0f, -1.0f,
                          1.0f, 0.85f, 0.40f, 2.0f, 20.0f};
-  hamun_rgba.resize(size_t(HAMUN_PREVIEW_W) * HAMUN_PREVIEW_H * 4);
+  rgba.resize(size_t(HAMUN_PREVIEW_W) * HAMUN_PREVIEW_H * 4);
   char error[1024] = {};
   const auto hamun_gpu_begin = std::chrono::steady_clock::now();
   const int ok = hamun_render_function(HAMUN_PREVIEW_W, HAMUN_PREVIEW_H,
-                                      hamun_rgba.data(), uint64_t(hamun_rgba.size()),
+                                      rgba.data(), uint64_t(rgba.size()),
                                       positions.data(), uint32_t(positions.size() / 3),
                                       indices.data(), uint32_t(indices.size()),
                                       view_projection, sun, 1, face_normals.data(),
@@ -239,7 +285,7 @@ static bool hamun_make_scene_frame(const bContext *context, Depsgraph *depsgraph
   if (!ok) {
     fprintf(stderr, "[HAMUN] Stage2 GPU render failed: %s\n",
             error[0] ? error : "unknown");
-    hamun_rgba.clear();
+    rgba.clear();
     return false;
   }
   /* Stage 3 success; object and triangle counts are logged periodically above. */
@@ -257,42 +303,48 @@ static void hamun_view_draw(RenderEngine * /*engine*/,
     return;
   }
   const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
+  HamunViewportFrame &frame = hamun_view_frame_for(region);
   const bool edit_mode_now = CTX_data_edit_object(context) != nullptr;
-  const bool edit_mode_changed = !hamun_frame_valid ||
-                                 (edit_mode_now != hamun_last_edit_mode);
-  bool camera_changed = !hamun_frame_valid || region != hamun_last_region;
+  const bool edit_mode_changed = !frame.valid ||
+                                 (edit_mode_now != frame.last_edit_mode);
+  bool camera_changed = !frame.valid;
   if (!camera_changed) {
     for (int i = 0; i < 16; ++i) {
-      if (std::fabs(rv3d->persmat[i / 4][i % 4] - hamun_last_view_projection[i]) > 1.0e-6f) {
+      if (std::fabs(rv3d->persmat[i / 4][i % 4] -
+                    frame.last_view_projection[i]) > 1.0e-6f) {
         camera_changed = true;
         break;
       }
     }
   }
 
+  const bool scene_changed = frame.seen_scene_revision != hamun_scene_revision;
   const auto now = std::chrono::steady_clock::now();
-  if ((camera_changed || edit_mode_changed || hamun_scene_dirty || !hamun_frame_valid) &&
-      now - hamun_last_render_attempt >= HAMUN_MIN_FRAME_INTERVAL &&
+  if ((camera_changed || edit_mode_changed || scene_changed || !frame.valid) &&
+      now - frame.last_render_attempt >= HAMUN_MIN_FRAME_INTERVAL &&
       hamun_render_function != nullptr) {
-    hamun_last_render_attempt = now;
+    frame.last_render_attempt = now;
     const auto hamun_frame_begin = std::chrono::steady_clock::now();
-    const bool hamun_frame_ok = hamun_make_scene_frame(context, depsgraph);
+    const bool hamun_frame_ok = hamun_make_scene_frame(context, depsgraph, frame.rgba);
     const auto hamun_frame_end = std::chrono::steady_clock::now();
     const double hamun_total_ms = std::chrono::duration<double, std::milli>(
         hamun_frame_end - hamun_frame_begin).count();
     if (hamun_total_ms > 50.0) {
-      fprintf(stderr, "[HAMUN][perf] SceneFrame=%.2f ms\n", hamun_total_ms);
+      fprintf(stderr, "[HAMUN][perf] SceneFrame=%.2f ms viewport=%p\n",
+              hamun_total_ms, static_cast<const void *>(region));
     }
     if (hamun_frame_ok) {
-      std::memcpy(hamun_last_view_projection, rv3d->persmat,
-                  sizeof(hamun_last_view_projection));
-      hamun_last_region = region;
-      hamun_frame_valid = true;
-      hamun_last_edit_mode = edit_mode_now;
-      hamun_scene_dirty = false;
+      std::memcpy(frame.last_view_projection, rv3d->persmat,
+                  sizeof(frame.last_view_projection));
+      frame.valid = true;
+      frame.last_edit_mode = edit_mode_now;
+      frame.seen_scene_revision = hamun_scene_revision;
+    }
+    else {
+      frame.valid = false;
     }
   }
-  if (hamun_rgba.empty()) {
+  if (frame.rgba.empty()) {
     return;
   }
 
@@ -312,7 +364,7 @@ static void hamun_view_draw(RenderEngine * /*engine*/,
     fprintf(stderr, "[HAMUN][texture] Could not acquire pooled RGBA texture\n");
     return;
   }
-  GPU_texture_update(tex, GPU_DATA_UBYTE, hamun_rgba.data());
+  GPU_texture_update(tex, GPU_DATA_UBYTE, frame.rgba.data());
   const double upload_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - upload_begin).count();
   static unsigned long long texture_draws = 0;
