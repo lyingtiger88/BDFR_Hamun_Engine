@@ -782,6 +782,8 @@ class HAMUN_OT_viewport_navigation(bpy.types.Operator):
     _held = None
     _area_ptr = None
     _window_ptr = None
+    _looking = False
+    _last_mouse = None
 
     @classmethod
     def poll(cls, context):
@@ -797,12 +799,17 @@ class HAMUN_OT_viewport_navigation(bpy.types.Operator):
         self._area = context.area
         self._rv3d = context.space_data.region_3d
         self._held = set()
+        self._looking = False
+        self._last_mouse = None
         self._timer = context.window_manager.event_timer_add(
             1.0 / 60.0, window=context.window)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
     def _finish(self, context):
+        self._looking = False
+        self._last_mouse = None
+        self._held.clear()
         if self._timer is not None:
             context.window_manager.event_timer_remove(self._timer)
             self._timer = None
@@ -817,6 +824,41 @@ class HAMUN_OT_viewport_navigation(bpy.types.Operator):
         # Let modal transforms, text input, popups, and other editors function.
         in_view = (context.area is not None and context.area.as_pointer() == self._area_ptr
                    and context.region is not None and context.region.type == "WINDOW")
+        # The same modal operator handles RMB camera look and held WASD.
+        # This avoids a separate native orbit operator taking keyboard focus.
+        if event.type == "RIGHTMOUSE":
+            if event.value == "RELEASE" and self._looking:
+                self._looking = False
+                self._last_mouse = None
+                return {"RUNNING_MODAL"}
+            if event.value == "PRESS" and in_view and context.mode == "OBJECT":
+                self._looking = True
+                self._last_mouse = (event.mouse_x, event.mouse_y)
+                return {"RUNNING_MODAL"}
+            return {"PASS_THROUGH"}
+        if event.type == "MOUSEMOVE" and self._looking:
+            if context.mode != "OBJECT":
+                self._looking = False
+                self._last_mouse = None
+                return {"PASS_THROUGH"}
+            x, y = event.mouse_x, event.mouse_y
+            if self._last_mouse is not None:
+                dx = max(-120, min(120, x - self._last_mouse[0]))
+                dy = max(-120, min(120, y - self._last_mouse[1]))
+                if dx or dy:
+                    from mathutils import Quaternion, Vector
+                    sensitivity = 0.003
+                    # Blender's view_rotation maps camera-local axes to world space.
+                    yaw = Quaternion((0.0, 0.0, 1.0), -dx * sensitivity)
+                    pitch = Quaternion((1.0, 0.0, 0.0), dy * sensitivity)
+                    yawed = yaw @ self._rv3d.view_rotation
+                    candidate = yawed @ pitch
+                    forward = candidate @ Vector((0.0, 0.0, -1.0))
+                    # Avoid flips at near-vertical pitch.
+                    self._rv3d.view_rotation = candidate if abs(forward.z) < 0.995 else yawed
+                    self._area.tag_redraw()
+            self._last_mouse = (x, y)
+            return {"RUNNING_MODAL"}
         if event.type in {"W", "A", "S", "D"}:
             if not in_view or context.mode != "OBJECT":
                 self._held.clear()
@@ -828,6 +870,8 @@ class HAMUN_OT_viewport_navigation(bpy.types.Operator):
             return {"RUNNING_MODAL"}
         if event.type in {"WINDOW_DEACTIVATE", "ESC"}:
             self._held.clear()
+            self._looking = False
+            self._last_mouse = None
             return {"PASS_THROUGH"}
         if event.type == "TIMER":
             if self._held and context.mode == "OBJECT":
