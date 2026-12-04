@@ -7,9 +7,14 @@
 #include "BKE_object.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_wrapper.hh"
+#include "BKE_attribute.hh"
+#include "BKE_customdata.hh"
+#include "BKE_image.hh"
 #include "DEG_depsgraph_query.hh"
 #include "DNA_object_types.h"
 #include "DNA_mesh_types.h"
+#include "DNA_material_types.h"
+#include "DNA_node_types.h"
 #include "DNA_view3d_types.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
@@ -21,6 +26,8 @@
 #include "GPU_texture.hh"
 #include "GPU_texture_pool.hh"
 #include "GPU_vertex_format.hh"
+#include "IMB_imbuf.hh"
+#include "IMB_imbuf_types.hh"
 
 #include <windows.h>
 #include <cstdio>
@@ -38,9 +45,15 @@ using HamunGpuRenderFn = int (*)(uint32_t, uint32_t, uint8_t *, uint64_t,
                                 const float *, uint32_t, const uint32_t *, uint32_t,
                                 const float *, const float *, uint32_t, const float *,
                                 char *, uint32_t);
+using HamunGpuRenderTexturedFn = int (*)(uint32_t, uint32_t, uint8_t *, uint64_t,
+                                        const float *, uint32_t, const uint32_t *, uint32_t,
+                                        const float *, const float *, uint32_t, const float *,
+                                        const float *, const uint8_t *, uint32_t, uint32_t,
+                                        char *, uint32_t, uint32_t, float, float);
 
 static HMODULE hamun_renderer_dll = nullptr;
 static HamunGpuRenderFn hamun_render_function = nullptr;
+static HamunGpuRenderTexturedFn hamun_render_textured_function = nullptr;
 static bool hamun_load_attempted = false;
 /* Stage 4.3: each Blender 3D View region needs its own CPU image, camera
  * state, and render throttle. TexturePool remains owned by the active GPU
@@ -101,13 +114,16 @@ static void hamun_load_renderer()
     fprintf(stderr, "[HAMUN] LoadLibrary failed (Windows error %lu)\n", GetLastError());
     return;
   }
+  hamun_render_textured_function = reinterpret_cast<HamunGpuRenderTexturedFn>(
+      GetProcAddress(hamun_renderer_dll, "hamun_gpu_viewport_render_shadow_textured"));
   hamun_render_function = reinterpret_cast<HamunGpuRenderFn>(
       GetProcAddress(hamun_renderer_dll, "hamun_gpu_viewport_render"));
-  if (hamun_render_function == nullptr) {
+  if (hamun_render_textured_function == nullptr && hamun_render_function == nullptr) {
     fprintf(stderr, "[HAMUN] GPU render entry point missing (Windows error %lu)\n", GetLastError());
     return;
   }
-  fprintf(stderr, "[HAMUN] Native Vulkan DLL bridge ready\n");
+  fprintf(stderr, "[HAMUN] Native Vulkan DLL bridge ready (textured=%d)\n",
+          int(hamun_render_textured_function != nullptr));
 }
 
 static void hamun_view_update(RenderEngine * /*engine*/,
@@ -124,6 +140,55 @@ static void hamun_view_update(RenderEngine * /*engine*/,
       item.second.seen_scene_revision = 0;
     }
   }
+}
+
+/* Copy the first Image Texture node image from the object's first material.
+ * This is deliberately a Stage 5 single-image bridge; per-face material batching
+ * is a separate ABI step. The ImBuf lock is released before returning. */
+static bool hamun_copy_material_image(Object *ob,
+                                      std::vector<uint8_t> &rgba,
+                                      uint32_t &width,
+                                      uint32_t &height)
+{
+  if (ob == nullptr || ob->mat == nullptr || ob->totcol <= 0) {
+    return false;
+  }
+  for (int material_index = 0; material_index < ob->totcol; ++material_index) {
+    Material *material = ob->mat[material_index];
+    if (material == nullptr || material->nodetree == nullptr) {
+      continue;
+    }
+    LISTBASE_FOREACH (bNode *, node, &material->nodetree->nodes) {
+      if (node->type != SH_NODE_TEX_IMAGE || node->id == nullptr || node->storage == nullptr) {
+        continue;
+      }
+      Image *image = reinterpret_cast<Image *>(node->id);
+      NodeTexImage *image_node = static_cast<NodeTexImage *>(node->storage);
+      void *lock = nullptr;
+      ImBuf *ibuf = BKE_image_acquire_ibuf(image, &image_node->iuser, &lock);
+      if (ibuf == nullptr) {
+        BKE_image_release_ibuf(image, ibuf, lock);
+        continue;
+      }
+      const bool valid_size = ibuf->x > 0 && ibuf->y > 0 && ibuf->x <= 4096 && ibuf->y <= 4096;
+      if (valid_size && ibuf->byte_buffer.data == nullptr && ibuf->float_buffer.data != nullptr) {
+        IMB_byte_from_float(ibuf);
+      }
+      if (!valid_size || ibuf->byte_buffer.data == nullptr) {
+        BKE_image_release_ibuf(image, ibuf, lock);
+        continue;
+      }
+      width = uint32_t(ibuf->x);
+      height = uint32_t(ibuf->y);
+      const size_t byte_count = size_t(width) * size_t(height) * 4;
+      rgba.assign(ibuf->byte_buffer.data, ibuf->byte_buffer.data + byte_count);
+      BKE_image_release_ibuf(image, ibuf, lock);
+      fprintf(stderr, "[HAMUN][texture] copied image '%s' %ux%u RGBA8\n",
+              image->id.name + 2, width, height);
+      return true;
+    }
+  }
+  return false;
 }
 
 /* Stage 3: accumulate all visible evaluated meshes in one indexed stream.
@@ -148,9 +213,18 @@ static bool hamun_make_scene_frame(const bContext *context,
   static thread_local std::vector<float> positions;
   static thread_local std::vector<uint32_t> indices;
   static thread_local std::vector<float> face_normals;
+  static thread_local std::vector<float> vertex_uv;
+  static thread_local std::vector<uint8_t> texture_rgba;
+  static thread_local uint32_t texture_width = 1;
+  static thread_local uint32_t texture_height = 1;
   positions.clear();
   indices.clear();
   face_normals.clear();
+  vertex_uv.clear();
+  texture_rgba.clear();
+  texture_width = 1;
+  texture_height = 1;
+  bool have_texture = false;
   const size_t max_triangles = 20000; /* Global safety budget, across objects. */
   size_t rendered_objects = 0;
   size_t skipped_objects = 0;
@@ -187,6 +261,13 @@ static bool hamun_make_scene_frame(const bContext *context,
     const Span<float3> verts = mesh->vert_positions();
     const Span<int> corner_verts = mesh->corner_verts();
     const Span<int3> triangles = mesh->corner_tris();
+    const char *uv_name = CustomData_get_active_layer_name(&mesh->corner_data, CD_PROP_FLOAT2);
+    const auto uv_attribute = uv_name != nullptr ?
+        mesh->attributes().lookup<float2>(uv_name, bke::AttrDomain::Corner) :
+        std::nullopt;
+    if (!have_texture) {
+      have_texture = hamun_copy_material_image(ob, texture_rgba, texture_width, texture_height);
+    }
     if (verts.is_empty() || triangles.is_empty()) {
       continue;
     }
@@ -225,6 +306,10 @@ static bool hamun_make_scene_frame(const bContext *context,
         positions.push_back(world[k].x);
         positions.push_back(world[k].y);
         positions.push_back(world[k].z);
+        const float2 uv = (uv_attribute && c < uv_attribute->size()) ?
+                              uv_attribute->get(c) : float2(0.0f, 0.0f);
+        vertex_uv.push_back(uv.x);
+        vertex_uv.push_back(uv.y);
         indices.push_back(base + uint32_t(k));
       }
       face_normals.push_back(normal.x);
@@ -267,12 +352,26 @@ static bool hamun_make_scene_frame(const bContext *context,
   rgba.resize(size_t(HAMUN_PREVIEW_W) * HAMUN_PREVIEW_H * 4);
   char error[1024] = {};
   const auto hamun_gpu_begin = std::chrono::steady_clock::now();
-  const int ok = hamun_render_function(HAMUN_PREVIEW_W, HAMUN_PREVIEW_H,
-                                      rgba.data(), uint64_t(rgba.size()),
-                                      positions.data(), uint32_t(positions.size() / 3),
-                                      indices.data(), uint32_t(indices.size()),
-                                      view_projection, sun, 1, face_normals.data(),
-                                      error, uint32_t(sizeof(error)));
+  int ok = 0;
+  if (hamun_render_textured_function != nullptr) {
+    static const uint8_t white_texel[4] = {255, 255, 255, 255};
+    const uint8_t *texture_pixels = have_texture ? texture_rgba.data() : white_texel;
+    ok = hamun_render_textured_function(
+        HAMUN_PREVIEW_W, HAMUN_PREVIEW_H, rgba.data(), uint64_t(rgba.size()),
+        positions.data(), uint32_t(positions.size() / 3),
+        indices.data(), uint32_t(indices.size()),
+        view_projection, sun, 1, face_normals.data(),
+        vertex_uv.data(), texture_pixels, texture_width, texture_height,
+        error, uint32_t(sizeof(error)), 1024, 1.0f, 1.0f);
+  }
+  else if (hamun_render_function != nullptr) {
+    ok = hamun_render_function(HAMUN_PREVIEW_W, HAMUN_PREVIEW_H,
+                               rgba.data(), uint64_t(rgba.size()),
+                               positions.data(), uint32_t(positions.size() / 3),
+                               indices.data(), uint32_t(indices.size()),
+                               view_projection, sun, 1, face_normals.data(),
+                               error, uint32_t(sizeof(error)));
+  }
   const auto hamun_gpu_end = std::chrono::steady_clock::now();
   static unsigned long long hamun_perf_frames = 0;
   ++hamun_perf_frames;
