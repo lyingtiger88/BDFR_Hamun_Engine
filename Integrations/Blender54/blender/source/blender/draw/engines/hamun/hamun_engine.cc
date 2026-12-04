@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <optional>
 #include <unordered_map>
 
 namespace blender {
