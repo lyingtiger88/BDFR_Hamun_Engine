@@ -15,6 +15,7 @@
 #include "DNA_mesh_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
+#include "DNA_image_types.h"
 #include "DNA_view3d_types.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
