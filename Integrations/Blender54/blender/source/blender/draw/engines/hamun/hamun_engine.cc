@@ -31,7 +31,6 @@
 #include <cmath>
 #include <chrono>
 #include <unordered_map>
-#include <limits>
 
 namespace blender {
 
