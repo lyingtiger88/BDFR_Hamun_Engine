@@ -96,9 +96,15 @@ static bool hamun_make_scene_frame(const bContext *context, Depsgraph *depsgraph
   }
   const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
 
-  std::vector<float> positions;
-  std::vector<uint32_t> indices;
-  std::vector<float> face_normals;
+  /* Reuse the CPU-side staging capacity across redraws. This is safe because
+   * the native bridge consumes the arrays synchronously before returning.
+   * Keep separate storage for each thread to avoid cross-viewport races. */
+  static thread_local std::vector<float> positions;
+  static thread_local std::vector<uint32_t> indices;
+  static thread_local std::vector<float> face_normals;
+  positions.clear();
+  indices.clear();
+  face_normals.clear();
   const size_t max_triangles = 20000; /* Global safety budget, across objects. */
   size_t rendered_objects = 0;
   size_t skipped_objects = 0;
