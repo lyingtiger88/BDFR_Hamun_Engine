@@ -19,6 +19,7 @@
 #include "GPU_shader.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
+#include "GPU_texture_pool.hh"
 #include "GPU_vertex_format.hh"
 
 #include <windows.h>
@@ -295,18 +296,31 @@ static void hamun_view_draw(RenderEngine * /*engine*/,
     return;
   }
 
-  gpu::Texture *tex = GPU_texture_create_2d("Hamun Vulkan RGBA",
-                                             HAMUN_PREVIEW_W,
-                                             HAMUN_PREVIEW_H,
-                                             1,
-                                             gpu::TextureFormat::UNORM_8_8_8_8,
-                                             GPU_TEXTURE_USAGE_SHADER_READ,
-                                             nullptr);
+  /* Stage 4.2: acquire a temporary texture from Blender's context-owned pool.
+   * Blender keeps reusable allocations alive and handles context teardown.
+   * Always upload: the acquired texture may hold data from a different caller.
+   * Never store the returned pointer beyond this draw callback. */
+  auto &texture_pool = gpu::TexturePool::get();
+  const auto upload_begin = std::chrono::steady_clock::now();
+  gpu::Texture *tex = texture_pool.acquire_texture_2d(
+      int2(int(HAMUN_PREVIEW_W), int(HAMUN_PREVIEW_H)),
+      1,
+      gpu::TextureFormat::UNORM_8_8_8_8,
+      GPU_TEXTURE_USAGE_SHADER_READ,
+      "Hamun Vulkan RGBA");
   if (tex == nullptr) {
-    fprintf(stderr, "[HAMUN] Could not create Blender GPU texture\n");
+    fprintf(stderr, "[HAMUN][texture] Could not acquire pooled RGBA texture\n");
     return;
   }
   GPU_texture_update(tex, GPU_DATA_UBYTE, hamun_rgba.data());
+  const double upload_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - upload_begin).count();
+  static unsigned long long texture_draws = 0;
+  ++texture_draws;
+  if ((texture_draws % 120) == 1 || upload_ms > 15.0) {
+    fprintf(stderr, "[HAMUN][texture] pooled upload=%.2f ms draw=%llu\n",
+            upload_ms, texture_draws);
+  }
 
   /* External-engine dispatcher already calls ED_region_pixelspace(). */
   GPUVertFormat *format = immVertexFormat();
@@ -329,7 +343,7 @@ static void hamun_view_draw(RenderEngine * /*engine*/,
   immEnd();
   immUnbindProgram();
   GPU_texture_unbind(tex);
-  GPU_texture_free(tex);
+  texture_pool.release_texture(tex);
 }
 
 RenderEngineType DRW_engine_viewport_hamun_type = {
