@@ -23,8 +23,27 @@ $installedBlob = (git -C $root hash-object --path=$relative -- $installed).Trim(
 if ($LASTEXITCODE -ne 0) { throw 'Could not hash installed source.' }
 $currentHash = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
 $targetHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
-if ($currentHash -ne $targetHash -and $installedBlob -ne $expectedStage43Blob) {
-  throw "Installed source is not the expected Stage 4.3 viewport baseline ($installedBlob). No files modified."
+# The installed source can be the Stage 4.3 baseline OR an earlier Stage 5
+# commit on this branch. Accept only blobs recorded in Git history, never an
+# arbitrary local edit. This also supports subsequent diagnostic-only updates.
+$approvedBlobs = @($expectedStage43Blob)
+$historyCommits = @(git -C $root log --format=%H HEAD -- $relative)
+if ($LASTEXITCODE -ne 0) { throw 'Could not verify Git source history.' }
+foreach ($revision in $historyCommits) {
+  if (-not $revision) { continue }
+  $historyBlob = (git -C $root rev-parse "$($revision):$relative" 2>$null)
+  if ($LASTEXITCODE -eq 0 -and $historyBlob) {
+    $approvedBlobs += $historyBlob.Trim()
+  }
+}
+if ($currentHash -ne $targetHash -and $installedBlob -notin $approvedBlobs) {
+  throw "Installed source is not a known Stage 4.3/5 Git revision ($installedBlob). No files modified."
+}
+# Do not install an uncommitted modification of the integration source.
+$trackedBlob = (git -C $root rev-parse "HEAD:$relative").Trim()
+$sourceBlob = (git -C $root hash-object -- $source).Trim()
+if ($trackedBlob -ne $sourceBlob) {
+  throw 'Stage 5 integration source has uncommitted edits. No files modified.'
 }
 $modified = $currentHash -ne $targetHash
 $backup = "$installed.stage5-texture-backup-$(Get-Date -Format yyyyMMdd_HHmmss)"
