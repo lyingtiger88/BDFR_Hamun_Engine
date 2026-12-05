@@ -10,6 +10,8 @@
 #include "BKE_attribute.hh"
 #include "BKE_customdata.hh"
 #include "BKE_image.hh"
+#include "BKE_material.hh"
+#include "BKE_node_legacy_types.hh"
 #include "DEG_depsgraph_query.hh"
 #include "DNA_object_types.h"
 #include "DNA_mesh_types.h"
@@ -17,6 +19,7 @@
 #include "DNA_node_types.h"
 #include "DNA_image_types.h"
 #include "DNA_view3d_types.h"
+#include "BLI_listbase.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "DNA_screen_types.h"
@@ -38,7 +41,6 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <optional>
 #include <unordered_map>
 
 namespace blender {
@@ -152,11 +154,11 @@ static bool hamun_copy_material_image(Object *ob,
                                       uint32_t &width,
                                       uint32_t &height)
 {
-  if (ob == nullptr || ob->mat == nullptr || ob->totcol <= 0) {
+  if (ob == nullptr || ob->totcol <= 0) {
     return false;
   }
   for (int material_index = 0; material_index < ob->totcol; ++material_index) {
-    Material *material = ob->mat[material_index];
+    Material *material = BKE_object_material_get(ob, short(material_index + 1));
     if (material == nullptr || material->nodetree == nullptr) {
       continue;
     }
@@ -264,9 +266,8 @@ static bool hamun_make_scene_frame(const bContext *context,
     const Span<int> corner_verts = mesh->corner_verts();
     const Span<int3> triangles = mesh->corner_tris();
     const char *uv_name = CustomData_get_active_layer_name(&mesh->corner_data, CD_PROP_FLOAT2);
-    const auto uv_attribute = uv_name != nullptr ?
-        mesh->attributes().lookup<float2>(uv_name, bke::AttrDomain::Corner) :
-        std::nullopt;
+    const auto uv_attribute = mesh->attributes().lookup<float2>(
+        uv_name != nullptr ? uv_name : "", bke::AttrDomain::Corner);
     if (!have_texture) {
       have_texture = hamun_copy_material_image(ob, texture_rgba, texture_width, texture_height);
     }
@@ -308,8 +309,10 @@ static bool hamun_make_scene_frame(const bContext *context,
         positions.push_back(world[k].x);
         positions.push_back(world[k].y);
         positions.push_back(world[k].z);
-        const float2 uv = (uv_attribute && c < uv_attribute->size()) ?
-                              uv_attribute->get(c) : float2(0.0f, 0.0f);
+        const int corner = corners[k];
+        const float2 uv = (uv_attribute && corner >= 0 &&
+                           corner < uv_attribute.varray.size()) ?
+                              uv_attribute.varray[corner] : float2(0.0f, 0.0f);
         vertex_uv.push_back(uv.x);
         vertex_uv.push_back(uv.y);
         indices.push_back(base + uint32_t(k));
