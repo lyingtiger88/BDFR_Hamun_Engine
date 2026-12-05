@@ -163,7 +163,7 @@ static bool hamun_copy_material_image(Object *ob,
       continue;
     }
     LISTBASE_FOREACH (bNode *, node, &material->nodetree->nodes) {
-      if (node->type != SH_NODE_TEX_IMAGE || node->id == nullptr || node->storage == nullptr) {
+      if (node->type_legacy != SH_NODE_TEX_IMAGE || node->id == nullptr || node->storage == nullptr) {
         continue;
       }
       Image *image = reinterpret_cast<Image *>(node->id);
