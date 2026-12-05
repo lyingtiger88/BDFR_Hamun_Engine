@@ -186,8 +186,6 @@ static bool hamun_copy_material_image(Object *ob,
       const size_t byte_count = size_t(width) * size_t(height) * 4;
       rgba.assign(ibuf->byte_buffer.data, ibuf->byte_buffer.data + byte_count);
       BKE_image_release_ibuf(image, ibuf, lock);
-      fprintf(stderr, "[HAMUN][texture] copied image '%s' %ux%u RGBA8\n",
-              image->id.name + 2, width, height);
       return true;
     }
   }
@@ -356,6 +354,18 @@ static bool hamun_make_scene_frame(const bContext *context,
   rgba.resize(size_t(HAMUN_PREVIEW_W) * HAMUN_PREVIEW_H * 4);
   char error[1024] = {};
   const auto hamun_gpu_begin = std::chrono::steady_clock::now();
+  /* Diagnostic summary at a controlled cadence, so an absent image or
+   * older DLL is easy to identify without spamming one log per GPU frame. */
+  static unsigned long long hamun_texture_probe_frames = 0;
+  ++hamun_texture_probe_frames;
+  if ((hamun_texture_probe_frames % 60) == 1) {
+    fprintf(stderr,
+            "[HAMUN][stage5] textured_export=%d image=%d size=%ux%u "
+            "uv=%zu vertices=%zu objects=%zu\n",
+            int(hamun_render_textured_function != nullptr), int(have_texture),
+            texture_width, texture_height, vertex_uv.size() / 2,
+            positions.size() / 3, rendered_objects);
+  }
   int ok = 0;
   if (hamun_render_textured_function != nullptr) {
     static const uint8_t white_texel[4] = {255, 255, 255, 255};
