@@ -161,12 +161,12 @@ static bool hamun_copy_material_image(Object *ob,
     if (material == nullptr || material->nodetree == nullptr) {
       continue;
     }
-    for (bNode *node : material->nodetree->nodes) {
-      if (node->type_legacy != SH_NODE_TEX_IMAGE || node->id == nullptr || node->storage == nullptr) {
+    for (bNode &node : material->nodetree->nodes) {
+      if (node.type_legacy != SH_NODE_TEX_IMAGE || node.id == nullptr || node.storage == nullptr) {
         continue;
       }
-      Image *image = reinterpret_cast<Image *>(node->id);
-      NodeTexImage *image_node = static_cast<NodeTexImage *>(node->storage);
+      Image *image = reinterpret_cast<Image *>(node.id);
+      NodeTexImage *image_node = static_cast<NodeTexImage *>(node.storage);
       void *lock = nullptr;
       ImBuf *ibuf = BKE_image_acquire_ibuf(image, &image_node->iuser, &lock);
       if (ibuf == nullptr) {
