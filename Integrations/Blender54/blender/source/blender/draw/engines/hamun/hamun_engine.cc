@@ -145,9 +145,10 @@ static void hamun_view_update(RenderEngine * /*engine*/,
   }
 }
 
-/* Copy the first Image Texture node image from the object's first material.
- * This is deliberately a Stage 5 single-image bridge; per-face material batching
- * is a separate ABI step. The ImBuf lock is released before returning. */
+/* Stage 5 image bridge: stream one image to the versioned single-texture
+ * Vulkan ABI. Oversized photos must NOT silently fall back to white: resample
+ * only the preview copy, without modifying Blender's original image buffer.
+ * Multi-material selection still requires a future per-material draw ABI. */
 static bool hamun_copy_material_image(Object *ob,
                                       std::vector<uint8_t> &rgba,
                                       uint32_t &width,
@@ -156,35 +157,100 @@ static bool hamun_copy_material_image(Object *ob,
   if (ob == nullptr || ob->totcol <= 0) {
     return false;
   }
+  static unsigned long long image_checks = 0;
   for (int material_index = 0; material_index < ob->totcol; ++material_index) {
     Material *material = BKE_object_material_get(ob, short(material_index + 1));
     if (material == nullptr || material->nodetree == nullptr) {
       continue;
     }
     for (bNode &node : material->nodetree->nodes) {
-      if (node.type_legacy != SH_NODE_TEX_IMAGE || node.id == nullptr || node.storage == nullptr) {
+      if (node.type_legacy != SH_NODE_TEX_IMAGE || node.id == nullptr ||
+          node.storage == nullptr) {
         continue;
       }
       Image *image = reinterpret_cast<Image *>(node.id);
       NodeTexImage *image_node = static_cast<NodeTexImage *>(node.storage);
+      ++image_checks;
+      const bool log_image = image_checks == 1 || (image_checks % 120) == 0;
       void *lock = nullptr;
       ImBuf *ibuf = BKE_image_acquire_ibuf(image, &image_node->iuser, &lock);
       if (ibuf == nullptr) {
+        if (log_image) {
+          fprintf(stderr, "[HAMUN][image] '%s': no image buffer; check file path/load\n",
+                  image->id.name + 2);
+        }
         BKE_image_release_ibuf(image, ibuf, lock);
         continue;
       }
-      const bool valid_size = ibuf->x > 0 && ibuf->y > 0 && ibuf->x <= 4096 && ibuf->y <= 4096;
-      if (valid_size && ibuf->byte_buffer.data == nullptr && ibuf->float_buffer.data != nullptr) {
+      const bool valid_size = ibuf->x > 0 && ibuf->y > 0;
+      if (valid_size && ibuf->byte_buffer.data == nullptr &&
+          ibuf->float_buffer.data != nullptr) {
         IMB_byte_from_float(ibuf);
       }
       if (!valid_size || ibuf->byte_buffer.data == nullptr) {
+        if (log_image) {
+          fprintf(stderr, "[HAMUN][image] '%s': invalid %dx%d or missing RGBA8 pixels\n",
+                  image->id.name + 2, ibuf->x, ibuf->y);
+        }
         BKE_image_release_ibuf(image, ibuf, lock);
         continue;
       }
-      width = uint32_t(ibuf->x);
-      height = uint32_t(ibuf->y);
-      const size_t byte_count = size_t(width) * size_t(height) * 4;
-      rgba.assign(ibuf->byte_buffer.data, ibuf->byte_buffer.data + byte_count);
+      constexpr uint32_t max_preview_dimension = 2048;
+      const uint32_t source_width = uint32_t(ibuf->x);
+      const uint32_t source_height = uint32_t(ibuf->y);
+      const double scale = std::min(
+          1.0,
+          std::min(double(max_preview_dimension) / source_width,
+                   double(max_preview_dimension) / source_height));
+      width = std::max(1u, uint32_t(double(source_width) * scale));
+      height = std::max(1u, uint32_t(double(source_height) * scale));
+      rgba.resize(size_t(width) * size_t(height) * 4);
+      const uint8_t *source_pixels = ibuf->byte_buffer.data;
+      if (width == source_width && height == source_height) {
+        std::memcpy(rgba.data(), source_pixels, rgba.size());
+      }
+      else {
+        /* Bilinear resampling in byte space is sufficient for the preview
+         * path; color-managed filtering is left for the material pipeline. */
+        for (uint32_t y = 0; y < height; ++y) {
+          const float sy = (float(y) + 0.5f) * float(source_height) / float(height) - 0.5f;
+          const float y_clamped = std::clamp(sy, 0.0f, float(source_height - 1));
+          const uint32_t y0 = uint32_t(y_clamped);
+          const uint32_t y1 = std::min(y0 + 1, source_height - 1);
+          const float fy = y_clamped - float(y0);
+          for (uint32_t x = 0; x < width; ++x) {
+            const float sx = (float(x) + 0.5f) * float(source_width) / float(width) - 0.5f;
+            const float x_clamped = std::clamp(sx, 0.0f, float(source_width - 1));
+            const uint32_t x0 = uint32_t(x_clamped);
+            const uint32_t x1 = std::min(x0 + 1, source_width - 1);
+            const float fx = x_clamped - float(x0);
+            const size_t p00 = (size_t(y0) * source_width + x0) * 4;
+            const size_t p10 = (size_t(y0) * source_width + x1) * 4;
+            const size_t p01 = (size_t(y1) * source_width + x0) * 4;
+            const size_t p11 = (size_t(y1) * source_width + x1) * 4;
+            const size_t dst = (size_t(y) * width + x) * 4;
+            for (int channel = 0; channel < 4; ++channel) {
+              const float top = float(source_pixels[p00 + channel]) * (1.0f - fx) +
+                                float(source_pixels[p10 + channel]) * fx;
+              const float bottom = float(source_pixels[p01 + channel]) * (1.0f - fx) +
+                                   float(source_pixels[p11 + channel]) * fx;
+              rgba[dst + channel] = uint8_t(std::clamp(
+                  top * (1.0f - fy) + bottom * fy + 0.5f, 0.0f, 255.0f));
+            }
+          }
+        }
+      }
+      if (log_image) {
+        const size_t first = 0;
+        const size_t center = (size_t(height / 2) * width + width / 2) * 4;
+        fprintf(stderr,
+                "[HAMUN][image] '%s' source=%ux%u preview=%ux%u "
+                "pixel0=%u,%u,%u pixelCenter=%u,%u,%u\n",
+                image->id.name + 2, source_width, source_height, width, height,
+                unsigned(rgba[first]), unsigned(rgba[first + 1]), unsigned(rgba[first + 2]),
+                unsigned(rgba[center]), unsigned(rgba[center + 1]),
+                unsigned(rgba[center + 2]));
+      }
       BKE_image_release_ibuf(image, ibuf, lock);
       return true;
     }
