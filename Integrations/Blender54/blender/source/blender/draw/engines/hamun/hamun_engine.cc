@@ -161,9 +161,7 @@ static bool hamun_copy_material_image(Object *ob,
     if (material == nullptr || material->nodetree == nullptr) {
       continue;
     }
-    for (bNode *node = static_cast<bNode *>(material->nodetree->nodes.first);
-         node != nullptr;
-         node = node->next) {
+    for (bNode *node : material->nodetree->all_nodes()) {
       if (node->type_legacy != SH_NODE_TEX_IMAGE || node->id == nullptr || node->storage == nullptr) {
         continue;
       }
