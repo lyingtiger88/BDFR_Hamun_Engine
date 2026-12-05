@@ -19,7 +19,6 @@
 #include "DNA_node_types.h"
 #include "DNA_image_types.h"
 #include "DNA_view3d_types.h"
-#include "BLI_listbase.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "DNA_screen_types.h"
@@ -162,7 +161,9 @@ static bool hamun_copy_material_image(Object *ob,
     if (material == nullptr || material->nodetree == nullptr) {
       continue;
     }
-    LISTBASE_FOREACH (bNode *, node, &material->nodetree->nodes) {
+    for (bNode *node = static_cast<bNode *>(material->nodetree->nodes.first);
+         node != nullptr;
+         node = node->next) {
       if (node->type_legacy != SH_NODE_TEX_IMAGE || node->id == nullptr || node->storage == nullptr) {
         continue;
       }
