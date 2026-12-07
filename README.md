@@ -453,7 +453,7 @@ This is a long-term capability target, not a claim that the current editor alrea
 
 - Keep HamunEditor as a native, integrated part of Hamun Engine; do not require Blender to run in the background.
 - Reuse suitable open standards, algorithms, and libraries where their licenses and technical fit permit it.
-- Do not copy or link Blender source code into Hamun until the GPL obligations and their effect on Hamun's licensing and distribution model have been reviewed.
+- Blender and UPBGE code may be integrated where the specific source licenses and dependencies are compatible with GPL-3.0-or-later; preserve copyright notices and comply with corresponding-source obligations.
 - Build capabilities around Hamun's existing C++20, CMake, asset, renderer, and scene-editor architecture.
 - Mark features as complete only after implementation and relevant build/tests confirm them.
 
@@ -926,7 +926,7 @@ Contribution guidelines will be added once the initial architecture, coding conv
 
 ## License
 
-A project license will be selected and documented before external distribution of production code.
+Hamun Engine is distributed as a combined work under GNU GPL-3.0-or-later; see [LICENSE](LICENSE). Existing MIT-licensed code remains available under its original terms; see [LICENSE-MIT](LICENSE-MIT). Third-party copyright notices and license terms remain applicable. When distributing binaries, provide corresponding source as required by the GPL.
 
 ---
 
