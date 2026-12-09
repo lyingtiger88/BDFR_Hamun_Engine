@@ -14,3 +14,7 @@ Both files are imported unchanged with their original NaN Holding BV copyright a
 The native Hamun wrapper is in Engine/HamunCore. The imported logger is private to HamunCore; no Blender, Python, or graphics dependencies are required. The sandbox reports the rolling CPU elapsed duration of RenderFrame (including any blocking work), not GPU execution time.
 
 This is the first narrow integration milestone, not a port of the UPBGE game engine. Scene conversion, logic, physics, animation and renderer integration require separate dependency and API review.
+
+## Fixed-step timing adaptation
+
+HamunCore GameTiming.cpp adapts the tick-rate and bounded frame-count portion of UPBGE KX_KetsjiEngine::GetFrameTimes from [KX_KetsjiEngine.cpp](https://github.com/UPBGE/upbge/blob/4dc87e2d169e922cd4b0749b86f6f04c35b0dd58/source/gameengine/Ketsji/KX_KetsjiEngine.cpp), original blob c8a8f3caaf7a363c372ffef5aa6b23fbb118eda2, GPL-2.0-or-later. Original notices retained. Hamun uses its own accumulator, rejects invalid elapsed times, clamps long stalls, retains sub-tick remainder, and drops excess whole ticks rather than stretching simulation steps. Camera input stays variable-step. Sandbox logs scheduled ticks; the foundation smoke test actually applies ticks to a HamunWorld entity. Full gameplay/physics dispatch is not implemented.

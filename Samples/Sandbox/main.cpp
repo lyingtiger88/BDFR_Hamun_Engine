@@ -2,6 +2,7 @@
 #include <Hamun/Assets/ImageAsset.hpp>
 #include <Hamun/Core/Log.hpp>
 #include <Hamun/Core/FrameProfiler.hpp>
+#include <Hamun/Core/GameTiming.hpp>
 #include <Hamun/Graph/VM.hpp>
 #include <Hamun/Hair/HairGpuResources.hpp>
 #include <Hamun/Hair/HairRuntime.hpp>
@@ -23,6 +24,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -51,8 +53,30 @@ bool HasArgument(
     return false;
 }
 
+void RunTimingWorldSelfTest()
+{
+    Hamun::Core::GameTiming timing;
+    Hamun::World::World world;
+    const auto entity = world.CreateEntity("FixedTickProbe");
+    unsigned int ticks = 0;
+    // Simulate one second at 144 render frames per second, independently of GPU.
+    for (int frame = 0; frame < 144; ++frame) {
+        const auto batch = timing.Advance(1.0 / 144.0);
+        for (unsigned int step = 0; step < batch.steps; ++step) {
+            auto* record = world.Find(entity);
+            if (!record) throw std::runtime_error("Timing probe entity missing");
+            record->transform.position.local.x += static_cast<float>(3.0 * batch.stepSeconds);
+            ++ticks;
+        }
+    }
+    if (ticks != 60 || std::abs(world.Find(entity)->transform.position.local.x - 3.0f) > 0.001f)
+        throw std::runtime_error("Fixed-tick world smoke test failed");
+    std::cout << "Hamun fixed-tick world smoke test: OK (60 ticks, 3 units)\n";
+}
+
 void RunFoundationSelfTests()
 {
+    RunTimingWorldSelfTest();
     Hamun::World::StreamingScheduler streaming;
     Hamun::World::WorldPosition observer{};
 
@@ -1648,6 +1672,9 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     int renderedFrames = 0;
     int fpsFrames = 0;
     Hamun::Core::FrameProfiler renderProfiler(120);
+    Hamun::Core::GameTiming gameTiming;
+    std::uint64_t scheduledTicks = 0;
+    double droppedTickSeconds = 0.0;
 
     Hamun::Core::Log(
         Hamun::Core::LogLevel::Info,
@@ -1664,9 +1691,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         const auto now =
             std::chrono::steady_clock::now();
 
-        float deltaSeconds =
-            std::chrono::duration<float>(
-                now - previousTime).count();
+        const double elapsedSeconds = std::chrono::duration<double>(now - previousTime).count();
+        const auto batch = gameTiming.Advance(elapsedSeconds);
+        scheduledTicks += batch.steps;
+        droppedTickSeconds += batch.droppedSeconds;
+        // Camera input remains variable-step; do not replay mouse deltas per tick.
+        float deltaSeconds = static_cast<float>(batch.acceptedSeconds);
 
         previousTime = now;
 
@@ -1946,6 +1976,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                     fpsWindow)
                 << " | CPU render ms (avg): "
                 << renderProfiler.AverageMilliseconds()
+                << " | Scheduled ticks: " << scheduledTicks
+                << " | Dropped sim s: " << droppedTickSeconds
                 << " | Camera: "
                 << camera.Position().x
                 << ", "
