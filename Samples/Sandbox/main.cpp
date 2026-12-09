@@ -1,6 +1,7 @@
 #include <Hamun/Assets/GltfAsset.hpp>
 #include <Hamun/Assets/ImageAsset.hpp>
 #include <Hamun/Core/Log.hpp>
+#include <Hamun/Core/FrameProfiler.hpp>
 #include <Hamun/Graph/VM.hpp>
 #include <Hamun/Hair/HairGpuResources.hpp>
 #include <Hamun/Hair/HairRuntime.hpp>
@@ -1646,6 +1647,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     int renderedFrames = 0;
     int fpsFrames = 0;
+    Hamun::Core::FrameProfiler renderProfiler(120);
 
     Hamun::Core::Log(
         Hamun::Core::LogLevel::Info,
@@ -1911,6 +1913,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 "FSR trace: submitting first frame.");
         }
 
+        const auto renderStart = std::chrono::steady_clock::now();
         if (!sceneRenderer.RenderFrame(
                 *backend,
                 submission)) {
@@ -1925,6 +1928,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             return false;
         }
 
+        renderProfiler.RecordSeconds(std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - renderStart).count());
         ++renderedFrames;
         ++fpsFrames;
 
@@ -1939,6 +1944,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 << static_cast<int>(
                     fpsFrames /
                     fpsWindow)
+                << " | CPU render ms (avg): "
+                << renderProfiler.AverageMilliseconds()
                 << " | Camera: "
                 << camera.Position().x
                 << ", "

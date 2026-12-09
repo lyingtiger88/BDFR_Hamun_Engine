@@ -23,6 +23,7 @@ set(HAMUN_TRESSFX_SDK_DIR "" CACHE PATH "Path to the AMD TressFX SDK root")
 option(HAMUN_WITH_FSR_SDK "Compile the AMD FSR SDK context bridge" OFF)
 set(HAMUN_FSR_SDK_DIR "" CACHE PATH "Path to the AMD FidelityFX/FSR SDK root")
 
+include(CTest)
 add_subdirectory(Engine/HamunCore)
 add_subdirectory(Engine/HamunPlatform)
 add_subdirectory(Engine/HamunProject)
