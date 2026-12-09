@@ -1,0 +1,351 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Hamun native Vulkan viewport - stage 1: GPU triangle proof + RGBA bridge. */
+
+#include "RE_engine.h"
+#include "BLT_translation.hh"
+#include "BKE_context.hh"
+#include "BKE_object.hh"
+#include "BKE_mesh.hh"
+#include "BKE_mesh_wrapper.hh"
+#include "DEG_depsgraph_query.hh"
+#include "DNA_object_types.h"
+#include "DNA_mesh_types.h"
+#include "DNA_view3d_types.h"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+#include "DNA_screen_types.h"
+#include "GPU_immediate.hh"
+#include "GPU_matrix.hh"
+#include "GPU_shader.hh"
+#include "GPU_state.hh"
+#include "GPU_texture.hh"
+#include "GPU_vertex_format.hh"
+
+#include <windows.h>
+#include <cstdio>
+#include <cstdint>
+#include <vector>
+#include <cstring>
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+
+namespace blender {
+
+using HamunGpuRenderFn = int (*)(uint32_t, uint32_t, uint8_t *, uint64_t,
+                                const float *, uint32_t, const uint32_t *, uint32_t,
+                                const float *, const float *, uint32_t, const float *,
+                                char *, uint32_t);
+
+static HMODULE hamun_renderer_dll = nullptr;
+static HamunGpuRenderFn hamun_render_function = nullptr;
+static bool hamun_load_attempted = false;
+/* Stage 2.1: invalidation + throttling for a synchronous Vulkan readback. */
+static bool hamun_frame_valid = false;
+static bool hamun_scene_dirty = true;
+static bool hamun_last_edit_mode = false;
+static float hamun_last_view_projection[16] = {};
+static const ARegion *hamun_last_region = nullptr;
+static std::chrono::steady_clock::time_point hamun_last_render_attempt{};
+static constexpr auto HAMUN_MIN_FRAME_INTERVAL = std::chrono::milliseconds(33);
+static std::vector<uint8_t> hamun_rgba;
+constexpr uint32_t HAMUN_PREVIEW_W = 512;
+constexpr uint32_t HAMUN_PREVIEW_H = 512;
+
+static void hamun_load_renderer()
+{
+  if (hamun_load_attempted) {
+    return;
+  }
+  hamun_load_attempted = true;
+
+  hamun_renderer_dll = LoadLibraryW(L"HamunRenderer.dll");
+  if (hamun_renderer_dll == nullptr) {
+    fprintf(stderr, "[HAMUN] LoadLibrary failed (Windows error %lu)\n", GetLastError());
+    return;
+  }
+  hamun_render_function = reinterpret_cast<HamunGpuRenderFn>(
+      GetProcAddress(hamun_renderer_dll, "hamun_gpu_viewport_render"));
+  if (hamun_render_function == nullptr) {
+    fprintf(stderr, "[HAMUN] GPU render entry point missing (Windows error %lu)\n", GetLastError());
+    return;
+  }
+  fprintf(stderr, "[HAMUN] Native Vulkan DLL bridge ready\n");
+}
+
+static void hamun_view_update(RenderEngine * /*engine*/,
+                              const bContext * /*context*/,
+                              Depsgraph * /*depsgraph*/)
+{
+  hamun_load_renderer();
+  /* Blender reports scene/depsgraph changes through this callback. */
+  hamun_scene_dirty = true;
+}
+
+/* Stage 3: accumulate all visible evaluated meshes in one indexed stream.
+ * Keep edit-mode evaluation, per-object transforms and a global triangle budget. */
+static bool hamun_make_scene_frame(const bContext *context, Depsgraph *depsgraph)
+{
+  if (hamun_render_function == nullptr || depsgraph == nullptr || context == nullptr) {
+    return false;
+  }
+  const ARegion *region = CTX_wm_region(context);
+  if (region == nullptr || region->regiondata == nullptr) {
+    fprintf(stderr, "[HAMUN] Stage2: viewport region unavailable\n");
+    return false;
+  }
+  const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
+
+  std::vector<float> positions;
+  std::vector<uint32_t> indices;
+  std::vector<float> face_normals;
+  const size_t max_triangles = 20000; /* Global safety budget, across objects. */
+  size_t rendered_objects = 0;
+  size_t skipped_objects = 0;
+  size_t accepted_triangles = 0;
+  bool limit_reached = false;
+
+  DEGObjectIterSettings iter_settings{};
+  iter_settings.depsgraph = depsgraph;
+  iter_settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY |
+                        DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET |
+                        DEG_ITER_OBJECT_FLAG_VISIBLE;
+
+  DEG_OBJECT_ITER_BEGIN (&iter_settings, ob) {
+    if (ob->type != OB_MESH) {
+      continue;
+    }
+    /* Edit-mode geometry is evaluated separately from the object-mode Mesh.
+     * Read Blender's final edit-mode evaluation instead of the stale object data.
+     * Mesh wrappers may still be backed by BMesh: materialize their arrays before
+     * requesting vert_positions() and corner_tris(). */
+    const bool is_edit_object = (ob->mode & OB_MODE_EDIT) != 0;
+    const Mesh *mesh = is_edit_object ? BKE_object_get_editmesh_eval_final(ob) :
+                                        BKE_object_get_evaluated_mesh(ob);
+    if (mesh == nullptr && is_edit_object) {
+      mesh = BKE_object_get_editmesh_eval_cage(ob);
+    }
+    if (mesh == nullptr) {
+      continue;
+    }
+    if (is_edit_object) {
+      BKE_mesh_wrapper_ensure_mdata(const_cast<Mesh *>(mesh));
+    }
+
+    const Span<float3> verts = mesh->vert_positions();
+    const Span<int> corner_verts = mesh->corner_verts();
+    const Span<int3> triangles = mesh->corner_tris();
+    if (verts.is_empty() || triangles.is_empty()) {
+      continue;
+    }
+    /* C ABI is one combined triangle stream. Reserve by total, not per mesh. */
+    const size_t remaining = max_triangles - accepted_triangles;
+    if (remaining == 0) {
+      limit_reached = true;
+      break;
+    }
+    const size_t tri_count = std::min(size_t(triangles.size()), remaining);
+    const size_t triangles_before = indices.size() / 3;
+    positions.reserve(positions.size() + tri_count * 9);
+    indices.reserve(indices.size() + tri_count * 3);
+    face_normals.reserve(face_normals.size() + tri_count * 3);
+    for (size_t tri_id = 0; tri_id < tri_count; ++tri_id) {
+      const int3 tri = triangles[tri_id];
+      const int corners[3] = {tri[0], tri[1], tri[2]};
+      float3 world[3];
+      bool valid = true;
+      for (int k = 0; k < 3; ++k) {
+        const int c = corners[k];
+        if (c < 0 || c >= corner_verts.size()) { valid = false; break; }
+        const int v = corner_verts[c];
+        if (v < 0 || v >= verts.size()) { valid = false; break; }
+        world[k] = math::transform_point(ob->object_to_world(), verts[v]);
+      }
+      if (!valid) { continue; }
+      const float3 e1 = world[1] - world[0];
+      const float3 e2 = world[2] - world[0];
+      float3 normal = math::cross(e1, e2);
+      const float length = math::length(normal);
+      if (length > 1.0e-12f) { normal /= length; }
+      else { normal = float3(0.0f, 0.0f, 1.0f); }
+      const uint32_t base = uint32_t(positions.size() / 3);
+      for (int k = 0; k < 3; ++k) {
+        positions.push_back(world[k].x);
+        positions.push_back(world[k].y);
+        positions.push_back(world[k].z);
+        indices.push_back(base + uint32_t(k));
+      }
+      face_normals.push_back(normal.x);
+      face_normals.push_back(normal.y);
+      face_normals.push_back(normal.z);
+    }
+    const size_t triangles_added = indices.size() / 3 - triangles_before;
+    accepted_triangles += triangles_added;
+    if (triangles_added > 0) {
+      ++rendered_objects;
+    }
+    else {
+      ++skipped_objects;
+    }
+    if (tri_count < size_t(triangles.size()) || accepted_triangles >= max_triangles) {
+      limit_reached = true;
+      break;
+    }
+  }
+  DEG_OBJECT_ITER_END;
+  static unsigned long long scene_log_counter = 0;
+  ++scene_log_counter;
+  if ((scene_log_counter % 30) == 1 || limit_reached) {
+    fprintf(stderr,
+            "[HAMUN][stage3] objects=%zu triangles=%zu skipped=%zu capped=%d\n",
+            rendered_objects, accepted_triangles, skipped_objects, int(limit_reached));
+  }
+  if (indices.empty()) {
+    fprintf(stderr, "[HAMUN][stage3] no visible triangles found\n");
+    return false;
+  }
+
+  float view_projection[16];
+  std::memcpy(view_projection, rv3d->persmat, sizeof(view_projection));
+  /* 12 floats: type, xyz position, xyz direction, RGB, energy, range. */
+  const float sun[12] = {0.0f, 0.0f, 0.0f, 2.0f,
+                         0.0f, 0.0f, -1.0f,
+                         1.0f, 0.85f, 0.40f, 2.0f, 20.0f};
+  hamun_rgba.resize(size_t(HAMUN_PREVIEW_W) * HAMUN_PREVIEW_H * 4);
+  char error[1024] = {};
+  const auto hamun_gpu_begin = std::chrono::steady_clock::now();
+  const int ok = hamun_render_function(HAMUN_PREVIEW_W, HAMUN_PREVIEW_H,
+                                      hamun_rgba.data(), uint64_t(hamun_rgba.size()),
+                                      positions.data(), uint32_t(positions.size() / 3),
+                                      indices.data(), uint32_t(indices.size()),
+                                      view_projection, sun, 1, face_normals.data(),
+                                      error, uint32_t(sizeof(error)));
+  const auto hamun_gpu_end = std::chrono::steady_clock::now();
+  static unsigned long long hamun_perf_frames = 0;
+  ++hamun_perf_frames;
+  const auto hamun_gpu_ms = std::chrono::duration<double, std::milli>(
+      hamun_gpu_end - hamun_gpu_begin).count();
+  if (hamun_gpu_ms > 50.0 || (hamun_perf_frames % 30) == 1) {
+    fprintf(stderr, "[HAMUN][perf] VulkanDLL=%.2f ms frame=%llu\n",
+            hamun_gpu_ms, hamun_perf_frames);
+  }
+  if (!ok) {
+    fprintf(stderr, "[HAMUN] Stage2 GPU render failed: %s\n",
+            error[0] ? error : "unknown");
+    hamun_rgba.clear();
+    return false;
+  }
+  /* Stage 3 success; object and triangle counts are logged periodically above. */
+  return true;
+}
+
+static void hamun_view_draw(RenderEngine * /*engine*/,
+                            const bContext *context,
+                            Depsgraph *depsgraph)
+{
+  hamun_load_renderer();
+  const ARegion *region = CTX_wm_region(context);
+  if (region == nullptr || region->winx <= 0 || region->winy <= 0 ||
+      region->regiondata == nullptr) {
+    return;
+  }
+  const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
+  const bool edit_mode_now = CTX_data_edit_object(context) != nullptr;
+  const bool edit_mode_changed = !hamun_frame_valid ||
+                                 (edit_mode_now != hamun_last_edit_mode);
+  bool camera_changed = !hamun_frame_valid || region != hamun_last_region;
+  if (!camera_changed) {
+    for (int i = 0; i < 16; ++i) {
+      if (std::fabs(rv3d->persmat[i / 4][i % 4] - hamun_last_view_projection[i]) > 1.0e-6f) {
+        camera_changed = true;
+        break;
+      }
+    }
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if ((camera_changed || edit_mode_changed || hamun_scene_dirty || !hamun_frame_valid) &&
+      now - hamun_last_render_attempt >= HAMUN_MIN_FRAME_INTERVAL &&
+      hamun_render_function != nullptr) {
+    hamun_last_render_attempt = now;
+    const auto hamun_frame_begin = std::chrono::steady_clock::now();
+    const bool hamun_frame_ok = hamun_make_scene_frame(context, depsgraph);
+    const auto hamun_frame_end = std::chrono::steady_clock::now();
+    const double hamun_total_ms = std::chrono::duration<double, std::milli>(
+        hamun_frame_end - hamun_frame_begin).count();
+    if (hamun_total_ms > 50.0) {
+      fprintf(stderr, "[HAMUN][perf] SceneFrame=%.2f ms\n", hamun_total_ms);
+    }
+    if (hamun_frame_ok) {
+      std::memcpy(hamun_last_view_projection, rv3d->persmat,
+                  sizeof(hamun_last_view_projection));
+      hamun_last_region = region;
+      hamun_frame_valid = true;
+      hamun_last_edit_mode = edit_mode_now;
+      hamun_scene_dirty = false;
+    }
+  }
+  if (hamun_rgba.empty()) {
+    return;
+  }
+
+  gpu::Texture *tex = GPU_texture_create_2d("Hamun Vulkan RGBA",
+                                             HAMUN_PREVIEW_W,
+                                             HAMUN_PREVIEW_H,
+                                             1,
+                                             gpu::TextureFormat::UNORM_8_8_8_8,
+                                             GPU_TEXTURE_USAGE_SHADER_READ,
+                                             nullptr);
+  if (tex == nullptr) {
+    fprintf(stderr, "[HAMUN] Could not create Blender GPU texture\n");
+    return;
+  }
+  GPU_texture_update(tex, GPU_DATA_UBYTE, hamun_rgba.data());
+
+  /* External-engine dispatcher already calls ED_region_pixelspace(). */
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(
+      format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  const uint uv = GPU_vertformat_attr_add(
+      format, "texCoord", gpu::VertAttrType::SFLOAT_32_32);
+
+  immBindBuiltinProgram(GPU_SHADER_3D_IMAGE);
+  immBindTexture("image", tex);
+  immBegin(GPU_PRIM_TRI_FAN, 4);
+  immAttr2f(uv, 0.0f, 1.0f);
+  immVertex3f(pos, 0.0f, 0.0f, 0.0f);
+  immAttr2f(uv, 1.0f, 1.0f);
+  immVertex3f(pos, float(region->winx), 0.0f, 0.0f);
+  immAttr2f(uv, 1.0f, 0.0f);
+  immVertex3f(pos, float(region->winx), float(region->winy), 0.0f);
+  immAttr2f(uv, 0.0f, 0.0f);
+  immVertex3f(pos, 0.0f, float(region->winy), 0.0f);
+  immEnd();
+  immUnbindProgram();
+  GPU_texture_unbind(tex);
+  GPU_texture_free(tex);
+}
+
+RenderEngineType DRW_engine_viewport_hamun_type = {
+    /*next*/ nullptr,
+    /*prev*/ nullptr,
+    /*idname*/ "HAMUN_VULKAN",
+    /*name*/ N_("HAMUN Vulkan"),
+    /*flag*/ 0,
+    /*update*/ nullptr,
+    /*render*/ nullptr,
+    /*render_frame_finish*/ nullptr,
+    /*draw*/ nullptr,
+    /*bake*/ nullptr,
+    /*view_update*/ &hamun_view_update,
+    /*view_draw*/ &hamun_view_draw,
+    /*view_pause*/ nullptr,
+    /*view_resume*/ nullptr,
+    /*update_script_node*/ nullptr,
+    /*update_render_passes*/ nullptr,
+    /*update_custom_camera*/ nullptr,
+    /*draw_engine*/ nullptr,
+    /*rna_ext*/ {nullptr, nullptr, nullptr},
+};
+
+}  // namespace blender
