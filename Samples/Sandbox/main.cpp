@@ -1,6 +1,8 @@
 #include <Hamun/Assets/GltfAsset.hpp>
 #include <Hamun/Assets/ImageAsset.hpp>
 #include <Hamun/Core/Log.hpp>
+#include <Hamun/Core/FrameProfiler.hpp>
+#include <Hamun/Core/GameTiming.hpp>
 #include <Hamun/Graph/VM.hpp>
 #include <Hamun/Hair/HairGpuResources.hpp>
 #include <Hamun/Hair/HairRuntime.hpp>
@@ -19,9 +21,12 @@
 #include <Hamun/Upscale/FsrRuntime.hpp>
 #include <Hamun/World/StreamingScheduler.hpp>
 #include <Hamun/World/World.hpp>
+#include <Hamun/World/GameObject.hpp>
+#include <Hamun/World/SceneGraph.hpp>
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -50,8 +55,45 @@ bool HasArgument(
     return false;
 }
 
+void RunTimingWorldSelfTest()
+{
+    using namespace Hamun::World;
+    Hamun::Core::GameTiming timing;
+    World world;
+    GameObject root=GameObject::Create(world,"FixedTickRoot");
+    GameObject child=GameObject::Create(world,"FixedTickProbe",root.Id());
+    if (!root || !child)
+        throw std::runtime_error("GameObject creation failed");
+    root.Transform()->position.local.x=10.0f;
+    root.Transform()->scale={2.0f,2.0f,2.0f};
+    child.Transform()->position.local.x=1.0f;
+    child.SetMesh({"Assets/TestScene.gltf",0});
+
+    unsigned int ticks=0;
+    for (int frame=0;frame<144;++frame) {
+        const auto batch=timing.Advance(1.0/144.0);
+        for (unsigned int step=0;step<batch.steps;++step) {
+            auto* transform=child.Transform();
+            if (!transform)
+                throw std::runtime_error("Timing probe entity missing");
+            transform->position.local.x+=static_cast<float>(3.0*batch.stepSeconds);
+            ++ticks;
+        }
+    }
+
+    SceneGraph graph(world);
+    std::vector<SceneNodeSnapshot> snapshot;
+    std::string error;
+    if (ticks!=60 || !graph.BuildSnapshot(snapshot,&error) ||
+        snapshot.size()!=2 ||
+        std::abs(snapshot[1].worldMatrix[12]-18.0)>0.001)
+        throw std::runtime_error("Fixed-tick SceneGraph smoke test failed: "+error);
+    std::cout<<"Hamun fixed-tick SceneGraph smoke test: OK (60 ticks, hierarchical world X=18)\\n";
+}
+
 void RunFoundationSelfTests()
 {
+    RunTimingWorldSelfTest();
     Hamun::World::StreamingScheduler streaming;
     Hamun::World::WorldPosition observer{};
 
@@ -1646,6 +1688,10 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     int renderedFrames = 0;
     int fpsFrames = 0;
+    Hamun::Core::FrameProfiler renderProfiler(120);
+    Hamun::Core::GameTiming gameTiming;
+    std::uint64_t scheduledTicks = 0;
+    double droppedTickSeconds = 0.0;
 
     Hamun::Core::Log(
         Hamun::Core::LogLevel::Info,
@@ -1662,9 +1708,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         const auto now =
             std::chrono::steady_clock::now();
 
-        float deltaSeconds =
-            std::chrono::duration<float>(
-                now - previousTime).count();
+        const double elapsedSeconds = std::chrono::duration<double>(now - previousTime).count();
+        const auto batch = gameTiming.Advance(elapsedSeconds);
+        scheduledTicks += batch.steps;
+        droppedTickSeconds += batch.droppedSeconds;
+        // Camera input remains variable-step; do not replay mouse deltas per tick.
+        float deltaSeconds = static_cast<float>(batch.acceptedSeconds);
 
         previousTime = now;
 
@@ -1911,6 +1960,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 "FSR trace: submitting first frame.");
         }
 
+        const auto renderStart = std::chrono::steady_clock::now();
         if (!sceneRenderer.RenderFrame(
                 *backend,
                 submission)) {
@@ -1925,6 +1975,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             return false;
         }
 
+        renderProfiler.RecordSeconds(std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - renderStart).count());
         ++renderedFrames;
         ++fpsFrames;
 
@@ -1939,6 +1991,10 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
                 << static_cast<int>(
                     fpsFrames /
                     fpsWindow)
+                << " | CPU render ms (avg): "
+                << renderProfiler.AverageMilliseconds()
+                << " | Scheduled ticks: " << scheduledTicks
+                << " | Dropped sim s: " << droppedTickSeconds
                 << " | Camera: "
                 << camera.Position().x
                 << ", "

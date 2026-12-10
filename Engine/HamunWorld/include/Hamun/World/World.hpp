@@ -70,6 +70,12 @@ public:
         EntityId entity,
         EntityId parent);
 
+    bool SetTransform(EntityId entity, const TransformComponent& transform);
+    bool SetMesh(EntityId entity, MeshComponent mesh);
+    bool RemoveMesh(EntityId entity);
+    bool SetMaterial(EntityId entity, MaterialComponent material);
+    bool RemoveMaterial(EntityId entity);
+
     [[nodiscard]] EntityRecord* Find(
         EntityId entity) noexcept;
 
