@@ -21,6 +21,8 @@
 #include <Hamun/Upscale/FsrRuntime.hpp>
 #include <Hamun/World/StreamingScheduler.hpp>
 #include <Hamun/World/World.hpp>
+#include <Hamun/World/GameObject.hpp>
+#include <Hamun/World/SceneGraph.hpp>
 
 #include <array>
 #include <chrono>
@@ -55,23 +57,38 @@ bool HasArgument(
 
 void RunTimingWorldSelfTest()
 {
+    using namespace Hamun::World;
     Hamun::Core::GameTiming timing;
-    Hamun::World::World world;
-    const auto entity = world.CreateEntity("FixedTickProbe");
-    unsigned int ticks = 0;
-    // Simulate one second at 144 render frames per second, independently of GPU.
-    for (int frame = 0; frame < 144; ++frame) {
-        const auto batch = timing.Advance(1.0 / 144.0);
-        for (unsigned int step = 0; step < batch.steps; ++step) {
-            auto* record = world.Find(entity);
-            if (!record) throw std::runtime_error("Timing probe entity missing");
-            record->transform.position.local.x += static_cast<float>(3.0 * batch.stepSeconds);
+    World world;
+    GameObject root=GameObject::Create(world,"FixedTickRoot");
+    GameObject child=GameObject::Create(world,"FixedTickProbe",root.Id());
+    if (!root || !child)
+        throw std::runtime_error("GameObject creation failed");
+    root.Transform()->position.local.x=10.0f;
+    root.Transform()->scale={2.0f,2.0f,2.0f};
+    child.Transform()->position.local.x=1.0f;
+    child.SetMesh({"Assets/TestScene.gltf",0});
+
+    unsigned int ticks=0;
+    for (int frame=0;frame<144;++frame) {
+        const auto batch=timing.Advance(1.0/144.0);
+        for (unsigned int step=0;step<batch.steps;++step) {
+            auto* transform=child.Transform();
+            if (!transform)
+                throw std::runtime_error("Timing probe entity missing");
+            transform->position.local.x+=static_cast<float>(3.0*batch.stepSeconds);
             ++ticks;
         }
     }
-    if (ticks != 60 || std::abs(world.Find(entity)->transform.position.local.x - 3.0f) > 0.001f)
-        throw std::runtime_error("Fixed-tick world smoke test failed");
-    std::cout << "Hamun fixed-tick world smoke test: OK (60 ticks, 3 units)\n";
+
+    SceneGraph graph(world);
+    std::vector<SceneNodeSnapshot> snapshot;
+    std::string error;
+    if (ticks!=60 || !graph.BuildSnapshot(snapshot,&error) ||
+        snapshot.size()!=2 ||
+        std::abs(snapshot[1].worldMatrix[12]-18.0)>0.001)
+        throw std::runtime_error("Fixed-tick SceneGraph smoke test failed: "+error);
+    std::cout<<"Hamun fixed-tick SceneGraph smoke test: OK (60 ticks, hierarchical world X=18)\\n";
 }
 
 void RunFoundationSelfTests()
