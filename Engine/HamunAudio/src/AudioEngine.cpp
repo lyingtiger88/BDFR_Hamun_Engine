@@ -227,10 +227,10 @@ std::unique_ptr<AudioSource> AudioEngine::CreateSource(
         ma_sound_set_pitch(&source->sound, config.pitch);
     }
 
-    ma_sound_set_min_distance(
-        &source->sound, std::max(0.001f, config.minDistance));
-    ma_sound_set_max_distance(
-        &source->sound, std::max(config.minDistance, config.maxDistance));
+    const float minDistance = std::max(0.001f, config.minDistance);
+    const float maxDistance = std::max(minDistance, config.maxDistance);
+    ma_sound_set_min_distance(&source->sound, minDistance);
+    ma_sound_set_max_distance(&source->sound, maxDistance);
     ma_sound_set_rolloff(
         &source->sound, std::max(0.0f, config.rolloff));
 
