@@ -63,9 +63,9 @@ $configureArguments = @(
     "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
 )
 
-$isWindows = ($env:OS -eq "Windows_NT")
+$runningOnWindows = ($env:OS -eq "Windows_NT")
 
-if ($isWindows) {
+if ($runningOnWindows) {
     $configureArguments += @(
         "-DHAMUN_BUILD_EDITOR=ON",
         "-DHAMUN_BUILD_LAUNCHER=ON",
