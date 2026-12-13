@@ -623,12 +623,12 @@ static void hamun_view_draw(RenderEngine * /*engine*/,
                             const bContext *context,
                             Depsgraph *depsgraph)
 {
-  hamun_load_renderer();
   if (hamun_stage6_native_gpu_enabled()) {
     /* Opt-in Stage 6 path; Stage 5 remains the default fallback. */
     hamun_draw_stage6_native_gpu_scene(context, depsgraph);
     return;
   }
+  hamun_load_renderer();
   const ARegion *region = CTX_wm_region(context);
   if (region == nullptr || region->winx <= 0 || region->winy <= 0 ||
       region->regiondata == nullptr) {
