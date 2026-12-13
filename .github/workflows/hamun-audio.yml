@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - feature/hamun-audio-miniaudio
+      - fix/pre-local-test-stabilization
   pull_request:
     branches:
       - main
+      - feature/hamun-audio-miniaudio
     paths:
       - "CMakeLists.txt"
       - "Engine/HamunAudio/**"
@@ -45,4 +47,4 @@ jobs:
         run: cmake --build build --config Release --target HamunAudioSmoke --parallel 2
 
       - name: Run audio smoke test
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release -R "^HamunAudioSmoke$" --output-on-failure
