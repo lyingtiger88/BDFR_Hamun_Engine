@@ -66,27 +66,34 @@ Passing `VkDevice` and `VkQueue` into the current DLL and keeping its existing p
 
 ## 5. Implementation sequence
 
-### Stage 6.1 — Bridge boundary and GPU target
-- Add a Blender-internal bridge interface with explicit frame/context lifetime.
-- Acquire a viewport output texture from Blender's GPU resource pool.
-- Add a capability check: active backend must be Vulkan; otherwise retain the current fallback.
-- Add debug assertions for active context, texture dimensions, format and usage.
-- Add a GPU-only clear/present proof that does not allocate a second Vulkan device and does not read pixels back.
+### Stage 6.1 — Blender-native GPU proof (implemented; awaiting local build)
+- Added an opt-in path controlled by `HAMUN_STAGE6_NATIVE_GPU=1`.
+- The path uses Blender's active GPU abstraction, its 3D uniform-color shader, matrix stack, and immediate triangle submission.
+- It draws evaluated visible meshes, including evaluated Edit Mode geometry, with a 20,000-triangle safety cap.
+- It bypasses the legacy Hamun DLL path and does not allocate a CPU RGBA framebuffer, read pixels back, or upload a CPU framebuffer.
+- Stage 5 remains the default path when the environment variable is absent.
+- This is a geometry/presentation proof, not yet the final Hamun Vulkan renderer: evaluated geometry is still streamed from CPU each draw and is diagnostic flat-shaded output.
 
-### Stage 6.2 — Render-graph integration
+### Stage 6.2 — Bridge boundary and GPU target
+- Add explicit frame/context lifetime and capability checks for the active Blender backend.
+- Replace immediate per-draw geometry streaming with persistent GPU vertex/index buffers and revision-based updates.
+- Introduce a GPU-resident output target owned by Blender's context/resource lifetime.
+- Add debug assertions for active context, target dimensions, format and usage.
+
+### Stage 6.3 — Render-graph integration
 - Prototype a dedicated render-graph node for Hamun rendering, or adapt Hamun's draw submission to Blender's GPU abstraction.
 - Declare output target and all sampled resources to the graph.
 - Implement synchronization/layout transitions through graph resource tracking.
 - Ensure no per-frame queue/device idle waits.
 
-### Stage 6.3 — GPU scene and material data
+### Stage 6.4 — GPU scene and material data
 - Upload mesh/UV/index data to persistent GPU buffers with revision-based updates.
 - Replace per-frame CPU geometry copies with GPU buffer updates only when Blender depsgraph revisions change.
 - Upload source images once per image revision; retain GPU textures with explicit lifetime and invalidation.
 - Introduce material-slot batching and per-face material indices. Do not silently use only the first material.
 - Keep the CPU path for unsupported image nodes and non-Vulkan fallback.
 
-### Stage 6.4 — Validation and retirement criteria
+### Stage 6.5 — Validation and retirement criteria
 - Compare output against Stage 5 for a textured UV cube, untextured cube, two-material mesh and multi-object scene.
 - Verify UV edits, image reload, mesh edits, object add/delete and camera movement.
 - Open two viewports with different camera orientations and verify independent output.
