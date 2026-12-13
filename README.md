@@ -405,6 +405,20 @@ The exact shader toolchain may evolve as the renderer is implemented.
 
 ---
 
+## Audio
+
+Hamun includes an initial standalone `HamunAudio` module backed by the pinned
+miniaudio 0.11.26 dependency. The first implementation provides engine/device
+initialization, managed sound sources, decoded and streaming playback modes,
+master/source volume, pitch, looping, and basic 3D source/listener transforms.
+A no-device smoke test validates initialization and source lifecycle without
+requiring an audio device.
+
+Advanced environmental acoustics through the optional Steam Audio C/C++ SDK,
+audio buses/events, asset-pipeline integration, and editor authoring remain
+future milestones. See [Hamun Audio Architecture](docs/AUDIO_ARCHITECTURE.md)
+and [Third-Party Audio Notices](docs/THIRD_PARTY_AUDIO_NOTICES.md).
+
 ## Physics
 
 Physics will be accessed through an engine-level abstraction instead of being tightly coupled to a single backend.
@@ -666,7 +680,9 @@ Win32 Window
 - [ ] Navigation
 - [ ] AI framework
 - [ ] Behavior/state graphs
-- [ ] Audio engine
+- [x] Audio runtime foundation (HamunAudio + miniaudio backend; headless smoke test)
+- [ ] Audio buses, events, asset integration, and editor authoring
+- [ ] Advanced environmental acoustics (optional Steam Audio integration)
 - [ ] Input mapping
 - [ ] Save/load system
 - [ ] Vehicle framework
