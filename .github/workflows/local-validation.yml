@@ -1,0 +1,37 @@
+name: Local Build Validation
+
+on:
+  push:
+    branches:
+      - fix/pre-local-test-stabilization
+  pull_request:
+    branches:
+      - feature/hamun-audio-miniaudio
+    paths:
+      - "CMakeLists.txt"
+      - "Engine/**"
+      - "Tools/**"
+      - "Samples/**"
+      - "scripts/Run-Local-SmokeTests.ps1"
+      - "docs/LOCAL_TESTING.md"
+      - ".github/workflows/local-validation.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hamun-local-validation-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-local-validation:
+    name: Windows full local validation
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run the documented local validation script
+        shell: pwsh
+        run: ./scripts/Run-Local-SmokeTests.ps1 -BuildDirectory build-ci-local -Configuration Release -Parallel 4
