@@ -23,7 +23,7 @@ Build a **native, independent 3D editor inside Hamun Game Engine** with a powerf
 - Prefer a coherent, integrated implementation over disconnected demo panels.
 - Keep changes on this feature branch until builds and tests pass.
 - Preserve clear provenance and license notices for every third-party dependency.
-- Do not copy Blender GPL code into the MIT-licensed Hamun codebase unless the project explicitly chooses and satisfies a compatible licensing strategy. Reusing ideas is not the same as copying implementation.
+- The repository's combined distribution is licensed under GPL-3.0-or-later. Any Blender-derived source must retain upstream copyright and license notices and be reviewed for license compatibility and corresponding-source obligations. Keep separately licensed third-party components under their original notices; do not describe the entire repository as MIT-licensed. Reusing ideas is not the same as copying implementation.
 
 - معماری فعلی هامون گسترش پیدا کند، نه اینکه موتور دومی ساخته شود.
 - ابزارهای ادیتور تا حد امکان از کد اجرایی بازی جدا باشند.
@@ -31,7 +31,7 @@ Build a **native, independent 3D editor inside Hamun Game Engine** with a powerf
 - به‌جای پنل‌های نمایشیِ جدا از هم، یک پیاده‌سازی منسجم و کاربردی ساخته شود.
 - تغییرات تا عبور از ساخت و تست‌ها در همین شاخه باقی بمانند.
 - منشأ و مجوز تمام وابستگی‌های جانبی ثبت شود.
-- کد GPL بلندر بدون تصمیم‌گیری روشن دربارهٔ مجوز و رعایت کامل الزامات آن وارد کد MIT هامون نشود. الهام‌گرفتن از ایده‌ها با کپی‌کردن پیاده‌سازی یکسان نیست.
+- توزیع یکپارچهٔ مخزن تحت مجوز GPL-3.0-or-later است. هر کد مشتق‌شده از Blender باید اعلان‌های حق‌نشر و مجوز بالادستی را حفظ کند و از نظر سازگاری مجوز و تعهدات انتشار کد متناظر بررسی شود. اجزای جانبی با مجوز مستقل باید اعلان‌های اصلی خود را حفظ کنند؛ کل مخزن نباید MIT معرفی شود. الهام‌گرفتن از ایده‌ها با کپی‌کردن پیاده‌سازی یکسان نیست.
 
 ## Existing foundation | زیرساخت فعلی
 
@@ -60,12 +60,12 @@ The current editor target is `Tools/HamunEditor`. Its known components include:
 - Map the current editor UI, scene/world representation, renderer interfaces, asset pipeline, and build/test setup.
 - Identify missing foundations and define the editor/runtime boundary.
 - Review Blender source organization and license obligations before considering code reuse.
-- Record an implementation decision: independent implementation, compatible third-party components, or an explicitly GPL-compatible distribution model.
+- Record the repository's GPL-3.0-or-later distribution model and maintain component-level third-party notices before selecting any Blender-derived or external implementation.
 
 - رابط فعلی ادیتور، مدل صحنه و جهان، رابط‌های رندرر، خط لولهٔ دارایی و روند ساخت و تست مستند شوند.
 - زیرساخت‌های ناقص و مرز میان ادیتور و بخش اجرایی مشخص شوند.
 - ساختار سورس Blender و الزامات مجوز آن پیش از هرگونه استفاده از کد بررسی شود.
-- تصمیم استفاده از پیاده‌سازی مستقل، اجزای جانبی سازگار، یا مدل انتشار سازگار با GPL ثبت شود.
+- مدل توزیع GPL-3.0-or-later مخزن ثبت شود و پیش از انتخاب هر پیاده‌سازی مشتق‌شده از Blender یا وابستگی بیرونی، اعلان مجوز هر جزء جداگانه نگهداری شود.
 
 ### 2. Editor foundation | زیرساخت ادیتور
 
