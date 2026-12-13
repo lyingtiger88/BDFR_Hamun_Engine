@@ -483,8 +483,8 @@ static bool hamun_stage6_native_gpu_enabled()
 {
   wchar_t value[8] = {};
   const DWORD length = GetEnvironmentVariableW(
-      L"HAMUN_STAGE6_NATIVE_GPU", value, DWORD(std::size(value)));
-  return length > 0 && length < std::size(value) &&
+      L"HAMUN_STAGE6_NATIVE_GPU", value, 8);
+  return length > 0 && length < 8 &&
          (value[0] == L'1' || value[0] == L'y' || value[0] == L'Y');
 }
 
@@ -599,8 +599,8 @@ static bool hamun_draw_stage6_native_gpu_scene(const bContext *context,
   if (program_bound) {
     immUnbindProgram();
   }
-  /* Restore the known neutral state used by Blender's following draw passes. */
-  GPU_depth_test(GPU_DEPTH_NONE);
+  /* Blender documents LESS_EQUAL as the default depth-test state. */
+  GPU_depth_test(GPU_DEPTH_LESS_EQUAL);
   if (projection_pushed) {
     GPU_matrix_pop_projection();
   }
