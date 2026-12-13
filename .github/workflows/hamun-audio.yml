@@ -1,0 +1,48 @@
+name: Hamun Audio
+
+on:
+  push:
+    branches:
+      - feature/hamun-audio-miniaudio
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "Engine/HamunAudio/**"
+      - "docs/AUDIO_ARCHITECTURE.md"
+      - ".github/workflows/hamun-audio.yml"
+
+jobs:
+  audio-smoke:
+    name: Audio smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DHAMUN_ENABLE_AUDIO=ON
+          -DHAMUN_BUILD_SANDBOX=OFF
+          -DHAMUN_BUILD_LAUNCHER=OFF
+          -DHAMUN_BUILD_EDITOR=OFF
+          -DHAMUN_ENABLE_D3D12=OFF
+          -DHAMUN_ENABLE_D3D11=OFF
+          -DHAMUN_ENABLE_VULKAN=OFF
+          -DHAMUN_ENABLE_GLES=OFF
+          -DBUILD_TESTING=ON
+
+      - name: Build audio smoke test
+        run: cmake --build build --config Release --target HamunAudioSmoke --parallel 2
+
+      - name: Run audio smoke test
+        run: ctest --test-dir build -C Release --output-on-failure
