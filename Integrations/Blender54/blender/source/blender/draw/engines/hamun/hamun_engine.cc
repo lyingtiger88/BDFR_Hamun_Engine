@@ -25,6 +25,7 @@
 #include "GPU_immediate.hh"
 #include "GPU_matrix.hh"
 #include "GPU_shader.hh"
+#include "GPU_shader_builtin.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
 #include "GPU_texture_pool.hh"
@@ -471,11 +472,163 @@ static bool hamun_make_scene_frame(const bContext *context,
   return true;
 }
 
+
+/* Stage 6.1: GPU-native proof path.
+ * This path deliberately uses Blender's active GPU backend and immediate
+ * geometry submission. It does not create a second Vulkan device, read pixels
+ * back from the GPU, or upload a CPU framebuffer. Geometry is still streamed
+ * from the evaluated depsgraph on the CPU; persistent GPU mesh buffers and
+ * render-graph integration are later Stage 6 milestones. */
+static bool hamun_stage6_native_gpu_enabled()
+{
+  wchar_t value[8] = {};
+  const DWORD length = GetEnvironmentVariableW(
+      L"HAMUN_STAGE6_NATIVE_GPU", value, DWORD(std::size(value)));
+  return length > 0 && length < std::size(value) &&
+         (value[0] == L'1' || value[0] == L'y' || value[0] == L'Y');
+}
+
+static bool hamun_draw_stage6_native_gpu_scene(const bContext *context,
+                                                Depsgraph *depsgraph)
+{
+  if (context == nullptr || depsgraph == nullptr) {
+    return false;
+  }
+  const ARegion *region = CTX_wm_region(context);
+  if (region == nullptr || region->regiondata == nullptr ||
+      region->winx <= 0 || region->winy <= 0) {
+    return false;
+  }
+  const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
+
+  constexpr size_t max_triangles = 20000;
+  size_t submitted_triangles = 0;
+  size_t submitted_objects = 0;
+  bool matrix_pushed = false;
+  bool projection_pushed = false;
+  bool program_bound = false;
+
+  GPU_matrix_push();
+  matrix_pushed = true;
+  GPU_matrix_push_projection();
+  projection_pushed = true;
+  GPU_matrix_set(rv3d->viewmat);
+  GPU_matrix_projection_set(rv3d->winmat);
+  GPU_depth_test(GPU_DEPTH_LESS_EQUAL);
+
+  GPUVertFormat *format = immVertexFormat();
+  const uint position = GPU_vertformat_attr_add(
+      format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  program_bound = true;
+  immUniformColor4f(0.28f, 0.62f, 0.94f, 1.0f);
+
+  DEGObjectIterSettings iter_settings{};
+  iter_settings.depsgraph = depsgraph;
+  iter_settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY |
+                        DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET |
+                        DEG_ITER_OBJECT_FLAG_VISIBLE;
+
+  DEG_OBJECT_ITER_BEGIN (&iter_settings, ob) {
+    if (ob->type != OB_MESH || submitted_triangles >= max_triangles) {
+      continue;
+    }
+    const bool is_edit_object = (ob->mode & OB_MODE_EDIT) != 0;
+    const Mesh *mesh = is_edit_object ? BKE_object_get_editmesh_eval_final(ob) :
+                                        BKE_object_get_evaluated_mesh(ob);
+    if (mesh == nullptr && is_edit_object) {
+      mesh = BKE_object_get_editmesh_eval_cage(ob);
+    }
+    if (mesh == nullptr) {
+      continue;
+    }
+    if (is_edit_object) {
+      BKE_mesh_wrapper_ensure_mdata(const_cast<Mesh *>(mesh));
+    }
+
+    const Span<float3> verts = mesh->vert_positions();
+    const Span<int> corner_verts = mesh->corner_verts();
+    const Span<int3> triangles = mesh->corner_tris();
+    if (verts.is_empty() || triangles.is_empty()) {
+      continue;
+    }
+
+    const size_t remaining = max_triangles - submitted_triangles;
+    const size_t triangle_count = std::min(size_t(triangles.size()), remaining);
+    if (triangle_count == 0) {
+      continue;
+    }
+
+    immBegin(GPU_PRIM_TRIS, uint(triangle_count * 3));
+    size_t object_triangles = 0;
+    for (size_t tri_id = 0; tri_id < triangle_count; ++tri_id) {
+      const int3 tri = triangles[tri_id];
+      const int corners[3] = {tri[0], tri[1], tri[2]};
+      float3 world[3];
+      bool valid = true;
+      for (int k = 0; k < 3; ++k) {
+        const int corner = corners[k];
+        if (corner < 0 || corner >= corner_verts.size()) {
+          valid = false;
+          break;
+        }
+        const int vertex = corner_verts[corner];
+        if (vertex < 0 || vertex >= verts.size()) {
+          valid = false;
+          break;
+        }
+        world[k] = math::transform_point(ob->object_to_world(), verts[vertex]);
+      }
+      if (!valid) {
+        continue;
+      }
+      for (int k = 0; k < 3; ++k) {
+        immVertex3f(position, world[k].x, world[k].y, world[k].z);
+      }
+      ++object_triangles;
+    }
+    immEnd();
+
+    if (object_triangles > 0) {
+      submitted_triangles += object_triangles;
+      ++submitted_objects;
+    }
+  }
+  DEG_OBJECT_ITER_END;
+
+  if (program_bound) {
+    immUnbindProgram();
+  }
+  /* Restore the known neutral state used by Blender's following draw passes. */
+  GPU_depth_test(GPU_DEPTH_NONE);
+  if (projection_pushed) {
+    GPU_matrix_pop_projection();
+  }
+  if (matrix_pushed) {
+    GPU_matrix_pop();
+  }
+
+  static unsigned long long native_gpu_frames = 0;
+  ++native_gpu_frames;
+  if ((native_gpu_frames % 60) == 1) {
+    fprintf(stderr,
+            "[HAMUN][stage6.1] Blender GPU backend draw: objects=%zu triangles=%zu "
+            "frame=%llu (CPU framebuffer readback=0)\\n",
+            submitted_objects, submitted_triangles, native_gpu_frames);
+  }
+  return submitted_triangles > 0;
+}
+
 static void hamun_view_draw(RenderEngine * /*engine*/,
                             const bContext *context,
                             Depsgraph *depsgraph)
 {
   hamun_load_renderer();
+  if (hamun_stage6_native_gpu_enabled()) {
+    /* Opt-in Stage 6 path; Stage 5 remains the default fallback. */
+    hamun_draw_stage6_native_gpu_scene(context, depsgraph);
+    return;
+  }
   const ARegion *region = CTX_wm_region(context);
   if (region == nullptr || region->winx <= 0 || region->winy <= 0 ||
       region->regiondata == nullptr) {
